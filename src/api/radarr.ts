@@ -157,6 +157,29 @@ export async function getAllRequiredTagIds(): Promise<number[]> {
     return tagIds;
 }
 
+// Radarr's "Prevent movie from being added to Radarr by lists" checkbox writes to
+// the import list exclusions table. Radarr only honours it inside its own import
+// list sync, and we add movies via POST /api/v3/movie directly, so we have to
+// check the exclusions ourselves or deleted movies get re-added on every run.
+export async function getExcludedTmdbIds(): Promise<Set<number>> {
+    try {
+        const response = await axios.get('/api/v3/exclusions');
+        const exclusions = response.data;
+
+        const tmdbIds = new Set<number>(
+            (Array.isArray(exclusions) ? exclusions : [])
+                .map((exclusion: any) => Number(exclusion?.tmdbId))
+                .filter((tmdbId: number) => Number.isInteger(tmdbId) && tmdbId > 0)
+        );
+
+        logger.debug(`Found ${tmdbIds.size} import list exclusions in Radarr`);
+        return tmdbIds;
+    } catch (error) {
+        logger.error({ error: describeError(error) }, 'Error getting import list exclusions from Radarr');
+        return new Set();
+    }
+}
+
 export async function upsertMovies(movies: LetterboxdMovie[]): Promise<void> {
     const qualityProfileId = await getQualityProfileId(env.RADARR_QUALITY_PROFILE);
 
@@ -172,7 +195,23 @@ export async function upsertMovies(movies: LetterboxdMovie[]): Promise<void> {
 
     const tagIds = await getAllRequiredTagIds();
 
-    await Bluebird.map(movies, movie => {
+    const excludedTmdbIds = await getExcludedTmdbIds();
+
+    const moviesToAdd = movies.filter(movie => {
+        const tmdbId = Number(movie.tmdbId);
+        if (Number.isInteger(tmdbId) && excludedTmdbIds.has(tmdbId)) {
+            logger.info(`Skipping ${movie.name} (TMDB: ${tmdbId}) because it is excluded in Radarr`);
+            return false;
+        }
+        return true;
+    });
+
+    const excludedCount = movies.length - moviesToAdd.length;
+    if (excludedCount > 0) {
+        logger.info(`Skipped ${excludedCount} of ${movies.length} movies excluded in Radarr`);
+    }
+
+    await Bluebird.map(moviesToAdd, movie => {
         return addMovie(movie, qualityProfileId, rootFolderPath, tagIds, env.RADARR_MINIMUM_AVAILABILITY);
     });
 }

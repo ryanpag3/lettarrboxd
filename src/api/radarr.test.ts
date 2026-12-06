@@ -46,6 +46,7 @@ import {
   getAllRequiredTagIds,
   addMovie,
   upsertMovies,
+  getExcludedTmdbIds,
   describeError,
 } from './radarr';
 
@@ -61,6 +62,10 @@ function makeAxiosError(status: number, data: unknown) {
 describe('radarr API', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    // clearAllMocks keeps implementations, so reset them too: tests that use
+    // mockImplementation would otherwise leak into later mockResolvedValueOnce tests.
+    mockAxiosInstance.get.mockReset();
+    mockAxiosInstance.post.mockReset();
   });
 
   describe('getQualityProfileId', () => {
@@ -442,6 +447,127 @@ describe('radarr API', () => {
         });
 
       await expect(upsertMovies(mockMovies)).rejects.toThrow('Could not get root folder');
+    });
+
+    // Route GETs by URL rather than by call order, so these stay correct
+    // regardless of the sequence upsertMovies makes its lookups in.
+    function mockUpsertGets(exclusions: unknown[]) {
+      mockAxiosInstance.get.mockImplementation((url: string) => {
+        switch (url) {
+          case '/api/v3/qualityprofile':
+            return Promise.resolve({ data: [{ id: 2, name: 'HD-1080p' }] });
+          case '/api/v3/rootfolder':
+            return Promise.resolve({ data: [{ id: 1, path: '/movies' }] });
+          case '/api/v3/tag':
+            return Promise.resolve({ data: [{ id: 1, label: 'letterboxd' }, { id: 2, label: 'tag1' }, { id: 3, label: 'tag2' }] });
+          case '/api/v3/exclusions':
+            return Promise.resolve({ data: exclusions });
+          default:
+            return Promise.resolve({ data: [] });
+        }
+      });
+      mockAxiosInstance.post.mockResolvedValue({ data: { id: 1 } });
+    }
+
+    function addedTitles() {
+      return mockAxiosInstance.post.mock.calls
+        .filter(([url]: [string]) => url === '/api/v3/movie')
+        .map(([, payload]: [string, { title: string }]) => payload.title);
+    }
+
+    it('should not add movies that are excluded in Radarr', async () => {
+      mockUpsertGets([{ id: 7, tmdbId: 123, movieTitle: 'Movie 1' }]);
+
+      await upsertMovies(mockMovies);
+
+      expect(addedTitles()).toEqual(['Movie 2']);
+    });
+
+    it('should add all movies when the exclusion list is empty', async () => {
+      mockUpsertGets([]);
+
+      await upsertMovies(mockMovies);
+
+      expect(addedTitles()).toEqual(['Movie 1', 'Movie 2']);
+    });
+
+    it('should add all movies when fetching exclusions fails', async () => {
+      mockAxiosInstance.get.mockImplementation((url: string) => {
+        switch (url) {
+          case '/api/v3/qualityprofile':
+            return Promise.resolve({ data: [{ id: 2, name: 'HD-1080p' }] });
+          case '/api/v3/rootfolder':
+            return Promise.resolve({ data: [{ id: 1, path: '/movies' }] });
+          case '/api/v3/tag':
+            return Promise.resolve({ data: [{ id: 1, label: 'letterboxd' }] });
+          case '/api/v3/exclusions':
+            return Promise.reject(new Error('Network error'));
+          default:
+            return Promise.resolve({ data: [] });
+        }
+      });
+      mockAxiosInstance.post.mockResolvedValue({ data: { id: 1 } });
+
+      await upsertMovies(mockMovies);
+
+      expect(addedTitles()).toEqual(['Movie 1', 'Movie 2']);
+    });
+
+    it('should skip every movie when all are excluded', async () => {
+      mockUpsertGets([{ tmdbId: 123 }, { tmdbId: 456 }]);
+
+      await upsertMovies(mockMovies);
+
+      expect(addedTitles()).toEqual([]);
+    });
+  });
+
+  describe('getExcludedTmdbIds', () => {
+    it('should return a set of excluded tmdb ids', async () => {
+      mockAxiosInstance.get.mockResolvedValueOnce({
+        data: [
+          { id: 1, tmdbId: 123, movieTitle: 'Movie 1' },
+          { id: 2, tmdbId: 456, movieTitle: 'Movie 2' },
+        ],
+      });
+
+      const result = await getExcludedTmdbIds();
+
+      expect(result).toEqual(new Set([123, 456]));
+      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/v3/exclusions');
+    });
+
+    it('should return an empty set when there are no exclusions', async () => {
+      mockAxiosInstance.get.mockResolvedValueOnce({ data: [] });
+
+      await expect(getExcludedTmdbIds()).resolves.toEqual(new Set());
+    });
+
+    it('should return an empty set on error rather than throwing', async () => {
+      mockAxiosInstance.get.mockRejectedValueOnce(new Error('Network error'));
+
+      await expect(getExcludedTmdbIds()).resolves.toEqual(new Set());
+      expect(logger.error).toHaveBeenCalled();
+    });
+
+    it('should ignore entries with a missing or unusable tmdbId', async () => {
+      mockAxiosInstance.get.mockResolvedValueOnce({
+        data: [
+          { id: 1, tmdbId: 123 },
+          { id: 2, tmdbId: null },
+          { id: 3 },
+          { id: 4, tmdbId: 0 },
+          { id: 5, tmdbId: 'not-a-number' },
+        ],
+      });
+
+      await expect(getExcludedTmdbIds()).resolves.toEqual(new Set([123]));
+    });
+
+    it('should tolerate a non-array response body', async () => {
+      mockAxiosInstance.get.mockResolvedValueOnce({ data: null });
+
+      await expect(getExcludedTmdbIds()).resolves.toEqual(new Set());
     });
   });
 });
